@@ -7,8 +7,8 @@ public class ArduinoReceiver : MonoBehaviour
 {
     [Header("Serial Port")]
     [Tooltip("Windows: COM3, COM4, COM5...")]
-    public string portName = "COM5";
-    public int baudRate = 115200;
+    public string portName = "COM13";
+    public int baudRate = 9600;
 
     [Header("Threshold, Debounce & Audio")]
     public int tapThreshold = 100;
