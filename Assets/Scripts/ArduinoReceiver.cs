@@ -37,10 +37,16 @@ public class ArduinoReceiver : MonoBehaviour
     [Tooltip("Triggered when the player taps above threshold while pointing at targetObject 5 times in a row.")]
     public UnityEvent onFivePointingTaps;
 
+    [Header("Miss Hint (5 Taps Without Hitting Target)")]
+    public int requiredNonPointingTapsForHint = 5;
+    [Tooltip("Hint GameObject (e.g. particle system) activated after tapping 5 times without hitting targetObject.")]
+    public GameObject hintParticleObject;
+
     private SerialPort stream;
     private bool isCurrentlyPointingAtTarget = false;
     private float nextAllowedTapTime = 0f;
     private int consecutivePointingTaps = 0;
+    private int consecutiveNonPointingTaps = 0;
 
     private void Start()
     {
@@ -182,6 +188,8 @@ public class ArduinoReceiver : MonoBehaviour
 
         if (isCurrentlyPointingAtTarget)
         {
+            consecutiveNonPointingTaps = 0;
+
             if (sfxSource != null && pointingSound != null)
             {
                 sfxSource.PlayOneShot(pointingSound);
@@ -209,7 +217,24 @@ public class ArduinoReceiver : MonoBehaviour
             {
                 sfxSource.PlayOneShot(thresholdSound);
             }
-            Debug.Log($"Tap ({value}) > {tapThreshold} away from target -> Threshold Sound");
+
+            consecutiveNonPointingTaps++;
+            Debug.Log($"Tap ({value}) > {tapThreshold} away from target -> Threshold Sound | Misses: {consecutiveNonPointingTaps}/{requiredNonPointingTapsForHint}");
+
+            if (consecutiveNonPointingTaps >= requiredNonPointingTapsForHint)
+            {
+                consecutiveNonPointingTaps = 0;
+                ActivateHintParticleObject();
+            }
+        }
+    }
+
+    private void ActivateHintParticleObject()
+    {
+        if (hintParticleObject != null)
+        {
+            hintParticleObject.SetActive(true);
+            Debug.Log("5 taps without hitting target -> Hint particle object activated.");
         }
     }
 
