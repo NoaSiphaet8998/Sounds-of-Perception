@@ -18,7 +18,7 @@ public class WhiteRoomTransition : MonoBehaviour
     [Tooltip("Four wall hinge pivots: [0] Z+, [1] Z-, [2] X+, [3] X-")]
     public Transform[] wallPivots = new Transform[4];
 
-    [Tooltip("Ceiling Transform whose localScale shrinks to zero during Stage 1.")]
+    [Tooltip("Ceiling Transform whose X and Z localScale shrink to zero during Stage 1 (Y stays unchanged).")]
     public Transform ceilingTransform;
 
     [Tooltip("Floor Renderer (used in Stage 2 fade).")]
@@ -28,7 +28,7 @@ public class WhiteRoomTransition : MonoBehaviour
     public Renderer[] wallRenderers = new Renderer[4];
 
     [Header("2. Timing & Wall Rotation")]
-    [Tooltip("Duration (in seconds) for Stage 1 (ceiling scale + walls hinge) and Stage 2 (floor + walls fade).")]
+    [Tooltip("Duration (in seconds) for Stage 1 (ceiling XZ scale + walls hinge) and Stage 2 (floor + walls fade).")]
     public float stepDuration = 1.2f;
 
     [Tooltip("Angle magnitude (in degrees) each wall hinges along its assigned axis.")]
@@ -45,7 +45,18 @@ public class WhiteRoomTransition : MonoBehaviour
     private static readonly int BaseColorId = Shader.PropertyToID("_BaseColor");
 
     private bool transitionStarted = false;
-    private bool waitingForControllerButton = false;
+    [SerializeField] private bool waitingForControllerButton = false;
+    private bool sceneLoadTriggered = false;
+
+    [Header("VR Advance Input Guard")]
+    [Tooltip("Minimum press value (0-1) required so light finger rests/touches don't trigger.")]
+    [Range(0.1f, 1f)]
+    public float minPressThreshold = 0.75f;
+
+    [Tooltip("Seconds to wait after transition finishes before accepting VR button presses.")]
+    public float inputGraceSeconds = 0.4f;
+
+    private float readyForButtonTime = 0f;
 
     private struct FadeTarget
     {
@@ -58,13 +69,20 @@ public class WhiteRoomTransition : MonoBehaviour
 
     private void Update()
     {
-        if (!waitingForControllerButton) return;
+        if (!waitingForControllerButton || sceneLoadTriggered) return;
 
-        if (AnyVrControllerButtonPressed())
+        if (AnyLeftOrRightTriggerPressed())
         {
-            waitingForControllerButton = false;
-            SceneManager.LoadScene(nextSceneName);
+            LoadNextSceneImmediate();
         }
+    }
+
+    public void LoadNextSceneImmediate()
+    {
+        if (sceneLoadTriggered) return;
+        sceneLoadTriggered = true;
+        waitingForControllerButton = false;
+        SceneManager.LoadScene(nextSceneName);
     }
 
     public void StartWhiteRoomTransition()
@@ -91,6 +109,11 @@ public class WhiteRoomTransition : MonoBehaviour
     {
         if (ambianceSource != null)
         {
+            if (!ambianceSource.gameObject.activeSelf)
+            {
+                ambianceSource.gameObject.SetActive(true);
+            }
+            ambianceSource.enabled = true;
             ambianceSource.loop = true;
             if (!ambianceSource.isPlaying)
             {
@@ -98,7 +121,7 @@ public class WhiteRoomTransition : MonoBehaviour
             }
         }
 
-        // STAGE 1: Ceiling scales down to zero + 4 walls hinge outward simultaneously
+        // STAGE 1: Ceiling X & Z scale down to zero (Y preserved) + 4 walls hinge outward simultaneously
         int wallCount = wallPivots != null ? wallPivots.Length : 0;
         Quaternion[] startRotations = new Quaternion[wallCount];
         Quaternion[] targetRotations = new Quaternion[wallCount];
@@ -113,6 +136,7 @@ public class WhiteRoomTransition : MonoBehaviour
         }
 
         Vector3 ceilingStartScale = ceilingTransform != null ? ceilingTransform.localScale : Vector3.one;
+        Vector3 ceilingTargetScale = new Vector3(0f, ceilingStartScale.y, 0f);
 
         float elapsed = 0f;
         while (elapsed < stepDuration)
@@ -122,7 +146,7 @@ public class WhiteRoomTransition : MonoBehaviour
 
             if (ceilingTransform != null)
             {
-                ceilingTransform.localScale = Vector3.Lerp(ceilingStartScale, Vector3.zero, t);
+                ceilingTransform.localScale = Vector3.Lerp(ceilingStartScale, ceilingTargetScale, t);
             }
 
             for (int i = 0; i < wallCount; i++)
@@ -138,7 +162,7 @@ public class WhiteRoomTransition : MonoBehaviour
 
         if (ceilingTransform != null)
         {
-            ceilingTransform.localScale = Vector3.zero;
+            ceilingTransform.localScale = ceilingTargetScale;
         }
 
         for (int i = 0; i < wallCount; i++)
@@ -188,8 +212,9 @@ public class WhiteRoomTransition : MonoBehaviour
             whiteRoomParent.SetActive(false);
         }
 
-        // Wait for any VR controller button press to load the next scene
+        // Wait for left or right VR controller button press to load the next scene
         waitingForControllerButton = true;
+        readyForButtonTime = Time.time + inputGraceSeconds;
     }
 
     private void AddFadeTarget(Renderer rend, List<FadeTarget> list)
@@ -244,28 +269,50 @@ public class WhiteRoomTransition : MonoBehaviour
         }
     }
 
-    private bool AnyVrControllerButtonPressed()
+    private bool AnyLeftOrRightTriggerPressed()
     {
+        if (Time.time < readyForButtonTime) return false;
+
 #if ENABLE_INPUT_SYSTEM
         foreach (var device in InputSystem.devices)
         {
             if (device is XRController xrController)
             {
+                bool isLeftOrRightHand = false;
+                foreach (var usage in xrController.usages)
+                {
+                    if (usage == UnityEngine.InputSystem.CommonUsages.LeftHand ||
+                        usage == UnityEngine.InputSystem.CommonUsages.RightHand)
+                    {
+                        isLeftOrRightHand = true;
+                        break;
+                    }
+                }
+
+                if (!isLeftOrRightHand) continue;
+
                 foreach (var control in xrController.allControls)
                 {
-                    if (control is ButtonControl button && button.wasPressedThisFrame)
+                    if (control is not ButtonControl button) continue;
+
+                    string controlName = button.name;
+                    if (controlName.Contains("Touch", System.StringComparison.OrdinalIgnoreCase) ||
+                        controlName.Contains("Proximity", System.StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    bool isTrigger =
+                        controlName.Equals("trigger", System.StringComparison.OrdinalIgnoreCase) ||
+                        controlName.Equals("triggerPressed", System.StringComparison.OrdinalIgnoreCase) ||
+                        controlName.Contains("indexTrigger", System.StringComparison.OrdinalIgnoreCase);
+
+                    if (isTrigger && button.wasPressedThisFrame && button.ReadValue() >= minPressThreshold)
                     {
                         return true;
                     }
                 }
             }
-        }
-#endif
-
-#if ENABLE_LEGACY_INPUT_MANAGER
-        if (Input.anyKeyDown)
-        {
-            return true;
         }
 #endif
         return false;

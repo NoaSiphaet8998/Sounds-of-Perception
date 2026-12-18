@@ -1,15 +1,11 @@
-using System;
-using System.IO.Ports;
 using UnityEngine;
 using UnityEngine.Events;
+#if ENABLE_INPUT_SYSTEM
+using UnityEngine.InputSystem;
+#endif
 
 public class ArduinoReceiver : MonoBehaviour
 {
-    [Header("Serial Port")]
-    [Tooltip("Windows: COM3, COM4, COM5...")]
-    public string portName = "COM13";
-    public int baudRate = 9600;
-
     [Header("Threshold, Debounce & Audio")]
     public int tapThreshold = 100;
     [Tooltip("Minimum time (in seconds) between accepted threshold taps.")]
@@ -18,16 +14,20 @@ public class ArduinoReceiver : MonoBehaviour
     public AudioClip thresholdSound;
     public AudioClip pointingSound;
 
-    [Header("Right Controller Aiming & Laser")]
-    [Tooltip("Assign RightControllerAnchor or the right controller transform.")]
+    [Header("Right Controller / Cane Aiming & Laser")]
+    [Tooltip("Assign RightControllerAnchor, a cane tip/shaft pivot, or the right controller transform.")]
     public Transform rightControllerOrigin;
     [Tooltip("Assign the specific target GameObject in the scene.")]
     public Transform targetObject;
     public float maxAimDistance = 15f;
+    [Tooltip("0 = exact raycast; > 0 uses a SphereCast radius to make aiming with a cane more forgiving.")]
+    public float aimSphereRadius = 0.08f;
+    [Tooltip("Smooths laser origin/direction to reduce jitter and brief tracking dropouts.")]
+    public float aimSmoothingSpeed = 20f;
     [Tooltip("Optional: set if the target uses child colliders.")]
     public bool includeChildColliders = true;
 
-    [Tooltip("Optional LineRenderer on the right controller for a visible laser beam.")]
+    [Tooltip("Optional LineRenderer on the right controller/cane for a visible laser beam.")]
     public LineRenderer laserLine;
     [Tooltip("Optional small sphere/quad transform placed where the laser hits.")]
     public Transform hitReticle;
@@ -42,14 +42,32 @@ public class ArduinoReceiver : MonoBehaviour
     [Tooltip("Hint GameObject (e.g. particle system) activated after tapping 5 times without hitting targetObject.")]
     public GameObject hintParticleObject;
 
-    private SerialPort stream;
+    [Header("Operator Cheat Keys (T = Tap, Space = Skip)")]
+    public bool enableCheatKeys = true;
+    [Tooltip("Simulated tap value used when pressing T (must exceed tapThreshold).")]
+    public int simulatedTapValue = 999;
+    [Tooltip("Optional reference to WhiteRoomTransition so Space can skip directly to nextSceneName after mission completion.")]
+    public WhiteRoomTransition whiteRoomTransition;
+
     private bool isCurrentlyPointingAtTarget = false;
     private float nextAllowedTapTime = 0f;
     private int consecutivePointingTaps = 0;
     private int consecutiveNonPointingTaps = 0;
+    private bool missionCompleted = false;
+
+    private bool hasSmoothedPose = false;
+    private Vector3 smoothedOrigin;
+    private Vector3 smoothedDirection;
+
+    private bool isSubscribedToTapEvent = false;
 
     private void Start()
     {
+        if (whiteRoomTransition == null)
+        {
+            whiteRoomTransition = FindFirstObjectByType<WhiteRoomTransition>();
+        }
+
         if (sfxSource == null)
         {
             sfxSource = GetComponent<AudioSource>();
@@ -59,28 +77,98 @@ public class ArduinoReceiver : MonoBehaviour
         {
             laserLine.positionCount = 2;
         }
+    }
 
-        stream = new SerialPort(portName, baudRate)
-        {
-            NewLine = "\n",
-            ReadTimeout = 5
-        };
+    private void OnEnable()
+    {
+        TrySubscribeToTapEvent();
+    }
 
-        try
-        {
-            stream.Open();
-            Debug.Log($"Serial Port {portName} opened.");
-        }
-        catch (Exception e)
-        {
-            Debug.LogError($"Failed to open {portName}: {e.Message}");
-        }
+    private void OnDisable()
+    {
+        UnsubscribeFromTapEvent();
     }
 
     private void Update()
     {
+        if (!isSubscribedToTapEvent)
+        {
+            TrySubscribeToTapEvent();
+        }
+
         UpdateLaserAndAimState();
-        ReadSerialTapData();
+        HandleCheatKeys();
+    }
+
+    private void TrySubscribeToTapEvent()
+    {
+        if (isSubscribedToTapEvent || RealReceiver.Instance == null) return;
+
+        RealReceiver.Instance.OnValidTapAboveThreshold += HandleIncomingTap;
+        isSubscribedToTapEvent = true;
+    }
+
+    private void UnsubscribeFromTapEvent()
+    {
+        if (!isSubscribedToTapEvent) return;
+
+        if (RealReceiver.Instance != null)
+        {
+            RealReceiver.Instance.OnValidTapAboveThreshold -= HandleIncomingTap;
+        }
+        isSubscribedToTapEvent = false;
+    }
+
+    private void HandleCheatKeys()
+    {
+        if (!enableCheatKeys) return;
+
+        bool tPressed = false;
+        bool spacePressed = false;
+
+#if ENABLE_INPUT_SYSTEM
+        if (Keyboard.current != null)
+        {
+            if (Keyboard.current.tKey.wasPressedThisFrame) tPressed = true;
+            if (Keyboard.current.spaceKey.wasPressedThisFrame) spacePressed = true;
+        }
+#endif
+
+#if ENABLE_LEGACY_INPUT_MANAGER
+        if (Input.GetKeyDown(KeyCode.T)) tPressed = true;
+        if (Input.GetKeyDown(KeyCode.Space)) spacePressed = true;
+#endif
+
+        if (tPressed)
+        {
+            if (RealReceiver.Instance != null && RealReceiver.Instance.ignoreAllTaps)
+            {
+                return;
+            }
+
+            int tapVal = simulatedTapValue > tapThreshold ? simulatedTapValue : tapThreshold + 1;
+            Debug.Log($"[Cheat] 'T' pressed -> simulating tap ({tapVal}) | PointingAtTarget: {isCurrentlyPointingAtTarget}");
+            HandleTapAboveThreshold(tapVal);
+        }
+
+        if (spacePressed)
+        {
+            if (!missionCompleted)
+            {
+                Debug.Log("[Cheat] 'Space' pressed -> completing 5-tap target mission.");
+                consecutivePointingTaps = 0;
+                consecutiveNonPointingTaps = 0;
+                TriggerFivePointingTapsEvent();
+            }
+            else
+            {
+                Debug.Log("[Cheat] 'Space' pressed -> mission already completed, skipping to next scene.");
+                if (whiteRoomTransition != null)
+                {
+                    whiteRoomTransition.LoadNextSceneImmediate();
+                }
+            }
+        }
     }
 
     private void UpdateLaserAndAimState()
@@ -93,13 +181,34 @@ public class ArduinoReceiver : MonoBehaviour
             return;
         }
 
-        Vector3 origin = rightControllerOrigin.position;
-        Vector3 direction = rightControllerOrigin.forward;
+        Vector3 rawOrigin = rightControllerOrigin.position;
+        Vector3 rawDirection = rightControllerOrigin.forward.normalized;
 
-        RaycastHit[] hits = Physics.RaycastAll(origin, direction, maxAimDistance);
+        if (!hasSmoothedPose)
+        {
+            smoothedOrigin = rawOrigin;
+            smoothedDirection = rawDirection;
+            hasSmoothedPose = true;
+        }
+        else if (aimSmoothingSpeed > 0f)
+        {
+            float blend = 1f - Mathf.Exp(-aimSmoothingSpeed * Time.deltaTime);
+            smoothedOrigin = Vector3.Lerp(smoothedOrigin, rawOrigin, blend);
+            smoothedDirection = Vector3.Slerp(smoothedDirection, rawDirection, blend).normalized;
+        }
+        else
+        {
+            smoothedOrigin = rawOrigin;
+            smoothedDirection = rawDirection;
+        }
+
+        RaycastHit[] hits = aimSphereRadius > 0f
+            ? Physics.SphereCastAll(smoothedOrigin, aimSphereRadius, smoothedDirection, maxAimDistance)
+            : Physics.RaycastAll(smoothedOrigin, smoothedDirection, maxAimDistance);
+
         bool hitAnything = false;
         float closestDistance = maxAimDistance;
-        Vector3 closestPoint = origin + direction * maxAimDistance;
+        Vector3 closestPoint = smoothedOrigin + smoothedDirection * maxAimDistance;
         bool hitTarget = false;
 
         if (hits != null && hits.Length > 0)
@@ -109,7 +218,7 @@ public class ArduinoReceiver : MonoBehaviour
                 if (hit.distance < closestDistance)
                 {
                     closestDistance = hit.distance;
-                    closestPoint = hit.point;
+                    closestPoint = hit.point != Vector3.zero ? hit.point : (smoothedOrigin + smoothedDirection * hit.distance);
                     hitAnything = true;
                 }
 
@@ -126,7 +235,7 @@ public class ArduinoReceiver : MonoBehaviour
         if (laserLine != null)
         {
             laserLine.enabled = true;
-            laserLine.SetPosition(0, origin);
+            laserLine.SetPosition(0, smoothedOrigin);
             laserLine.SetPosition(1, closestPoint);
         }
 
@@ -140,45 +249,21 @@ public class ArduinoReceiver : MonoBehaviour
         }
     }
 
-    private void ReadSerialTapData()
+    private void HandleIncomingTap(int value)
     {
-        if (stream == null || !stream.IsOpen) return;
-        if (stream.BytesToRead <= 0) return;
-
-        try
+        if (value > tapThreshold)
         {
-            string line = stream.ReadLine().Trim();
-
-            if (line.StartsWith("TAP:"))
-            {
-                string numberPart = line.Substring(4).Trim();
-                if (int.TryParse(numberPart, out int value))
-                {
-                    Debug.Log($"TAP: {value}");
-
-                    if (value > tapThreshold)
-                    {
-                        HandleTapAboveThreshold(value);
-                    }
-                }
-                else
-                {
-                    Debug.LogWarning($"Received TAP prefix with non-integer value: '{line}'");
-                }
-            }
-        }
-        catch (TimeoutException)
-        {
-            // Normal if a full line hasn't arrived yet
-        }
-        catch (Exception e)
-        {
-            Debug.LogWarning($"Serial read error: {e.Message}");
+            HandleTapAboveThreshold(value);
         }
     }
 
     private void HandleTapAboveThreshold(int value)
     {
+        if (RealReceiver.Instance != null && RealReceiver.Instance.ignoreAllTaps)
+        {
+            return;
+        }
+
         if (Time.time < nextAllowedTapTime)
         {
             return;
@@ -206,7 +291,6 @@ public class ArduinoReceiver : MonoBehaviour
         }
         else
         {
-            // Broke the consecutive pointing-tap streak
             if (consecutivePointingTaps > 0)
             {
                 Debug.Log($"Streak reset (was {consecutivePointingTaps}) because tap ({value}) was not pointing at target.");
@@ -240,9 +324,15 @@ public class ArduinoReceiver : MonoBehaviour
 
     private void TriggerFivePointingTapsEvent()
     {
+        missionCompleted = true;
         Debug.Log("<color=red>5 consecutive pointing taps reached! Triggering event.</color>");
         TurnTargetRed();
         onFivePointingTaps?.Invoke();
+
+        if (RealReceiver.Instance != null)
+        {
+            RealReceiver.Instance.NotifyMissionCompleted();
+        }
     }
 
     private void TurnTargetRed()
@@ -260,28 +350,5 @@ public class ArduinoReceiver : MonoBehaviour
                 rend.material.color = Color.red;
             }
         }
-    }
-
-    private void ClosePort()
-    {
-        if (stream != null)
-        {
-            if (stream.IsOpen)
-            {
-                stream.Close();
-            }
-            stream.Dispose();
-            stream = null;
-        }
-    }
-
-    private void OnDisable()
-    {
-        ClosePort();
-    }
-
-    private void OnApplicationQuit()
-    {
-        ClosePort();
     }
 }
